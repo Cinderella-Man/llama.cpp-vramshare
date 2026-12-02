@@ -18,6 +18,7 @@
 #define Q8_MAXDEV GGML_CUDA_MAX_DEVICES
 #define Q8_NT 256
 #define Q8_BLOCKS 128
+#define Q8_RING_BLOCKS 64  // at most one block per SM: the ring kernel's blocks wait across devices
 
 struct q8_peers {
     int8_t *   stg[Q8_MAXDEV];   // device d's staging: [n sources][cap] int8
@@ -28,12 +29,23 @@ struct q8_peers {
     unsigned * ag[Q8_MAXDEV];    // device d's flags from each owner: [n]
 };
 
+// Ring variant (GGML_CUDA_AR_Q8_RING=1, the default): one direction 0 -> 1 -> ... -> 0, the pattern under which the
+// CPU's P2P fabric moves the most (19 GB/s against 14 for every direction at once on an X570 with three RTX 3090s).
+struct q8_ring_peers {
+    int8_t *   slot[Q8_MAXDEV];   // device d's receive slots: [2 parities][2 (n - 1) steps][rcap] int8
+    __half *   sslot[Q8_MAXDEV];  // their scales: [2][2 (n - 1)][rcap / 32]
+    unsigned * flag[Q8_MAXDEV];   // device d's step flags, written by its left neighbour: [2 (n - 1)]
+};
+
 struct ggml_cuda_ar_q8 {
     int                  n = 0;
     std::vector<int>     devices;
     int64_t              cap = 0;  // elements the staging holds
     q8_peers             p = {};
-    unsigned *           ctr[Q8_MAXDEV] = {};  // per device: [0] calls done, [1..3] last-block counters
+    unsigned *           ctr[Q8_MAXDEV] = {};  // per device: [0] calls done, [1..3] last-block counters, [4..20) ring's
+    bool                 ring = true;
+    int64_t              rcap = 0;  // values per ring slot (one chunk)
+    q8_ring_peers        r = {};
 };
 
 static __device__ __forceinline__ unsigned q8_ld_acquire(const unsigned * p) {
@@ -193,6 +205,108 @@ static __global__ void __launch_bounds__(Q8_NT) q8_gather(float * x, q8_peers P,
     q8_last_block(ctr + 3, [&]() { *(volatile unsigned *) ctr = e; });
 }
 
+// Ring: n chunks; reduce-scatter in n - 1 steps (step s: send chunk (me - s) mod n to the right, the received partial
+// of it added from step 1 on, re-compressed), then this rank's chunk (me + 1) mod n is complete: compress it once,
+// keep the decoded sum, send it on; all-gather in n - 1 steps, the compressed sums forwarded as they are. Slot
+// (parity, k) on the receiving rank: k = s for the reduce-scatter steps, n - 1 + t for the all-gather steps. Every
+// block waits only for the left neighbour; at most one block per SM (all resident).
+static __device__ __forceinline__ int64_t q8_chunk(int c, int64_t nu, int n) { return (int64_t) c * nu / n; }
+
+static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers R, int me, int n, int64_t nu,
+                                                        int64_t rcap, unsigned * ctr) {
+    const unsigned e     = *(volatile unsigned *) ctr + 1;
+    const int      par   = e & 1;
+    const int      right = (me + 1) % n;
+    const int      lane  = threadIdx.x & 31;
+    const int64_t  w0 = (int64_t) blockIdx.x * (Q8_NT / 32) + (threadIdx.x >> 5), nw = (int64_t) gridDim.x * (Q8_NT / 32);
+    const int      steps = 2 * (n - 1);
+    auto q_at = [&](int d, int k) { return R.slot[d] + ((int64_t) (par * steps + k)) * rcap; };
+    auto s_at = [&](int d, int k) { return R.sslot[d] + ((int64_t) (par * steps + k)) * (rcap / 32); };
+    auto wait = [&](int k) {
+        if (threadIdx.x == 0) {
+            while (q8_ld_acquire(R.flag[me] + k) < e) {
+            }
+        }
+        __syncthreads();
+    };
+    auto signal = [&](int k) {  // after every block's writes of step k: raise the right neighbour's flag k
+        q8_last_block(ctr + 4 + k, [&]() { q8_st_release(R.flag[right] + k, e); });
+    };
+    // reduce-scatter
+    for (int s = 0; s < n - 1; s++) {
+        const int     c  = ((me - s) % n + n) % n;
+        const int64_t cb = q8_chunk(c, nu, n), ce = q8_chunk(c + 1, nu, n);
+        if (s > 0) {
+            wait(s - 1);
+        }
+        for (int64_t u = cb + w0; u < ce; u += nw) {
+            const int64_t o = (u - cb) * 128 + lane * 4;
+            float4 f = *(const float4 *) (x + u * 128 + lane * 4);
+            float  v[4] = {f.x, f.y, f.z, f.w};
+            if (s > 0) {
+                float w[4];
+                q8_decode(q_at(me, s - 1) + o, s_at(me, s - 1) + o / 32, w);
+                v[0] += w[0]; v[1] += w[1]; v[2] += w[2]; v[3] += w[3];
+            }
+            char4  q;
+            __half sc;
+            q8_encode(v, q, sc);
+            *(char4 *) (q_at(right, s) + o) = q;
+            if ((lane & 7) == 0) {
+                s_at(right, s)[o / 32] = sc;
+            }
+        }
+        signal(s);
+    }
+    // this rank's chunk: the last partial in, the sum compressed once
+    {
+        const int     c  = (me + 1) % n;
+        const int64_t cb = q8_chunk(c, nu, n), ce = q8_chunk(c + 1, nu, n);
+        wait(n - 2);
+        for (int64_t u = cb + w0; u < ce; u += nw) {
+            const int64_t o = (u - cb) * 128 + lane * 4;
+            float4 f = *(const float4 *) (x + u * 128 + lane * 4);
+            float  v[4] = {f.x, f.y, f.z, f.w};
+            float  w[4];
+            q8_decode(q_at(me, n - 2) + o, s_at(me, n - 2) + o / 32, w);
+            v[0] += w[0]; v[1] += w[1]; v[2] += w[2]; v[3] += w[3];
+            char4  q;
+            __half sc;
+            q8_encode(v, q, sc);
+            const float d = __half2float(sc);
+            *(float4 *) (x + u * 128 + lane * 4) = make_float4(q.x * d, q.y * d, q.z * d, q.w * d);
+            *(char4 *) (q_at(right, n - 1) + o) = q;
+            if ((lane & 7) == 0) {
+                s_at(right, n - 1)[o / 32] = sc;
+            }
+        }
+        signal(n - 1);
+    }
+    // all-gather: step t brings chunk (me - t) mod n, forwarded unless it is the last
+    for (int t = 0; t < n - 1; t++) {
+        const int     c  = ((me - t) % n + n) % n;
+        const int64_t cb = q8_chunk(c, nu, n), ce = q8_chunk(c + 1, nu, n);
+        const int     k  = n - 1 + t;
+        wait(k);
+        for (int64_t u = cb + w0; u < ce; u += nw) {
+            const int64_t o = (u - cb) * 128 + lane * 4;
+            float v[4];
+            q8_decode(q_at(me, k) + o, s_at(me, k) + o / 32, v);
+            *(float4 *) (x + u * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
+            if (t < n - 2) {
+                *(char4 *) (q_at(right, k + 1) + o) = __ldcg((const char4 *) (q_at(me, k) + o));
+                if ((lane & 7) == 0) {
+                    s_at(right, k + 1)[o / 32] = __ldcg(s_at(me, k) + o / 32);
+                }
+            }
+        }
+        if (t < n - 2) {
+            signal(k + 1);
+        }
+    }
+    q8_last_block(ctr + 3, [&]() { *(volatile unsigned *) ctr = e; });
+}
+
 static void q8_free_buffers(ggml_cuda_ar_q8 * ar) {
     for (int d = 0; d < ar->n; d++) {
         ggml_cuda_set_device(ar->devices[d]);
@@ -204,8 +318,13 @@ static void q8_free_buffers(ggml_cuda_ar_q8 * ar) {
         ar->p.sstg[d] = nullptr;
         ar->p.sum[d]  = nullptr;
         ar->p.ssum[d] = nullptr;
+        CUDA_CHECK(cudaFree(ar->r.slot[d]));
+        CUDA_CHECK(cudaFree(ar->r.sslot[d]));
+        ar->r.slot[d]  = nullptr;
+        ar->r.sslot[d] = nullptr;
     }
-    ar->cap = 0;
+    ar->cap  = 0;
+    ar->rcap = 0;
 }
 
 static bool q8_grow(ggml_cuda_ar_q8 * ar, int64_t ne) {
@@ -217,10 +336,14 @@ static bool q8_grow(ggml_cuda_ar_q8 * ar, int64_t ne) {
         CUDA_CHECK(cudaDeviceSynchronize());
     }
     q8_free_buffers(ar);
-    const int64_t cap = (ne + (1 << 20) - 1) / (1 << 20) * (1 << 20);
+    const int64_t cap  = (ne + (1 << 20) - 1) / (1 << 20) * (1 << 20);
+    const int64_t rcap = (cap / 128 / ar->n + 2) * 128;
+    const int64_t nslot = 2 * 2 * (ar->n - 1);
     for (int d = 0; d < ar->n; d++) {
         ggml_cuda_set_device(ar->devices[d]);
-        if (cudaMalloc(&ar->p.stg[d], (size_t) ar->n * cap) != cudaSuccess ||
+        if (cudaMalloc(&ar->r.slot[d], (size_t) nslot * rcap) != cudaSuccess ||
+            cudaMalloc(&ar->r.sslot[d], (size_t) nslot * (rcap / 32) * sizeof(__half)) != cudaSuccess ||
+            cudaMalloc(&ar->p.stg[d], (size_t) ar->n * cap) != cudaSuccess ||
             cudaMalloc(&ar->p.sstg[d], (size_t) ar->n * (cap / 32) * sizeof(__half)) != cudaSuccess ||
             cudaMalloc(&ar->p.sum[d], (size_t) cap) != cudaSuccess ||
             cudaMalloc(&ar->p.ssum[d], (size_t) (cap / 32) * sizeof(__half)) != cudaSuccess) {
@@ -229,7 +352,8 @@ static bool q8_grow(ggml_cuda_ar_q8 * ar, int64_t ne) {
             return false;
         }
     }
-    ar->cap = cap;
+    ar->cap  = cap;
+    ar->rcap = rcap;
     GGML_LOG_INFO("q8 AllReduce: staging for %lld values per call (%.1f MiB per device)\n", (long long) cap,
                   (ar->n + 1) * cap * (1.0 + 2.0 / 32) / 1048576.0);
     return true;
@@ -241,6 +365,8 @@ ggml_cuda_ar_q8 * ggml_cuda_ar_q8_init(const int * devices, size_t n_devices) {
     }
     auto * ar = new ggml_cuda_ar_q8;
     ar->n = (int) n_devices;
+    const char * ring_env = getenv("GGML_CUDA_AR_Q8_RING");
+    ar->ring = ring_env ? atoi(ring_env) != 0 : true;
     ar->devices.assign(devices, devices + n_devices);
     for (int d = 0; d < ar->n; d++) {
         ggml_cuda_set_device(devices[d]);
@@ -268,10 +394,12 @@ ggml_cuda_ar_q8 * ggml_cuda_ar_q8_init(const int * devices, size_t n_devices) {
         }
         CUDA_CHECK(cudaMalloc(&ar->p.rs[d], Q8_MAXDEV * sizeof(unsigned)));
         CUDA_CHECK(cudaMalloc(&ar->p.ag[d], Q8_MAXDEV * sizeof(unsigned)));
-        CUDA_CHECK(cudaMalloc(&ar->ctr[d], 4 * sizeof(unsigned)));
+        CUDA_CHECK(cudaMalloc(&ar->ctr[d], 24 * sizeof(unsigned)));
+        CUDA_CHECK(cudaMalloc(&ar->r.flag[d], 16 * sizeof(unsigned)));
+        CUDA_CHECK(cudaMemset(ar->r.flag[d], 0, 16 * sizeof(unsigned)));
         CUDA_CHECK(cudaMemset(ar->p.rs[d], 0, Q8_MAXDEV * sizeof(unsigned)));
         CUDA_CHECK(cudaMemset(ar->p.ag[d], 0, Q8_MAXDEV * sizeof(unsigned)));
-        CUDA_CHECK(cudaMemset(ar->ctr[d], 0, 4 * sizeof(unsigned)));
+        CUDA_CHECK(cudaMemset(ar->ctr[d], 0, 24 * sizeof(unsigned)));
         CUDA_CHECK(cudaDeviceSynchronize());
     }
     return ar;
@@ -297,6 +425,9 @@ void ggml_cuda_ar_q8_free(ggml_cuda_ar_q8 * ar) {
         if (ar->ctr[d]) {
             CUDA_CHECK(cudaFree(ar->ctr[d]));
         }
+        if (ar->r.flag[d]) {
+            CUDA_CHECK(cudaFree(ar->r.flag[d]));
+        }
     }
     delete ar;
 }
@@ -306,6 +437,14 @@ bool ggml_cuda_ar_q8_allreduce(ggml_cuda_ar_q8 * ar, float ** data, int64_t ne, 
         return false;
     }
     const int64_t nu = ne / 128;
+    if (ar->ring) {
+        for (int d = 0; d < ar->n; d++) {
+            ggml_cuda_set_device(ar->devices[d]);
+            q8_ring<<<Q8_RING_BLOCKS, Q8_NT, 0, streams[d]>>>(data[d], ar->r, d, ar->n, nu, ar->rcap, ar->ctr[d]);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        return true;
+    }
     for (int d = 0; d < ar->n; d++) {
         ggml_cuda_set_device(ar->devices[d]);
         q8_push<<<Q8_BLOCKS, Q8_NT, 0, streams[d]>>>(data[d], ar->p, d, ar->n, nu, ar->cap, ar->ctr[d]);
