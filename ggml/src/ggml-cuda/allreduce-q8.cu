@@ -44,6 +44,7 @@ struct ggml_cuda_ar_q8 {
     q8_peers             p = {};
     unsigned *           ctr[Q8_MAXDEV] = {};  // per device: [0] calls done, [1..3] last-block counters, [4..20) ring's
     bool                 ring = true;
+    int                  bits = 8;  // GGML_CUDA_AR_Q8_BITS: 8 or 4 (ring only)
     int64_t              rcap = 0;  // values per ring slot (one chunk)
     q8_ring_peers        r = {};
 };
@@ -263,6 +264,34 @@ static __device__ __forceinline__ void q8_dec32(uint4 q0, uint4 q1, __half sch, 
     }
 }
 
+// 4-bit variant (GGML_CUDA_AR_Q8_BITS=4): 32 values in 16 bytes (symmetric, -7..7, one scale absmax / 7).
+static __device__ __forceinline__ void q4_enc32(const float v[32], uint4 & q0, __half & sc) {
+    float m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        m = fmaxf(m, fabsf(v[i]));
+    }
+    sc = __float2half(m / 7.0f);
+    const float s = __half2float(sc), inv = s > 0.0f ? 1.0f / s : 0.0f;
+    unsigned w[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        const int q = max(-7, min(7, __float2int_rn(v[i] * inv)));
+        w[i / 8] |= ((unsigned) q & 0xFu) << (4 * (i % 8));
+    }
+    q0 = make_uint4(w[0], w[1], w[2], w[3]);
+}
+static __device__ __forceinline__ void q4_dec32(uint4 q0, __half sch, float v[32]) {
+    const float    s    = __half2float(sch);
+    const unsigned w[4] = {q0.x, q0.y, q0.z, q0.w};
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        const int q = ((int) (w[i / 8] << (28 - 4 * (i % 8)))) >> 28;  // sign-extend the nibble
+        v[i] = q * s;
+    }
+}
+
+template <int BITS>
 static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers R, int me, int n, int64_t nu,
                                                         int64_t rcap, unsigned * ctr) {
     const unsigned e     = *(volatile unsigned *) ctr + 1;
@@ -284,14 +313,41 @@ static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers
     auto signal = [&](int k) {  // after every block's writes of step k: raise the right neighbour's flag k
         q8_last_block(ctr + 4 + k, [&]() { q8_st_release(R.flag[right] + k, e); });
     };
-    auto get = [&](int k, int64_t r, float v[32]) {  // unit r (relative to its chunk) of this rank's slot k
-        const int8_t * q = q_at(me, k) + r * Q8_RU;
-        q8_dec32(__ldcg((const uint4 *) (q + o0)), __ldcg((const uint4 *) (q + o1)), __ldcg(s_at(me, k) + r * 32 + lane), v);
+    constexpr int UB = Q8_RU * BITS / 8;  // bytes per unit
+    auto ld = [&](int k, int64_t r, uint4 & q0, uint4 & q1, __half & sc) {  // unit r (relative to its chunk), slot k
+        const int8_t * q = q_at(me, k) + r * UB;
+        q0 = __ldcg((const uint4 *) (q + o0));
+        if (BITS == 8) {
+            q1 = __ldcg((const uint4 *) (q + o1));
+        }
+        sc = __ldcg(s_at(me, k) + r * 32 + lane);
+    };
+    auto dec = [&](uint4 q0, uint4 q1, __half sc, float v[32]) {
+        if (BITS == 8) {
+            q8_dec32(q0, q1, sc, v);
+        } else {
+            q4_dec32(q0, sc, v);
+        }
+    };
+    auto enc = [&](const float v[32], uint4 & q0, uint4 & q1, __half & sc) {
+        if (BITS == 8) {
+            q8_enc32(v, q0, q1, sc);
+        } else {
+            q4_enc32(v, q0, sc);
+        }
+    };
+    auto get = [&](int k, int64_t r, float v[32]) {
+        uint4 q0, q1;
+        __half sc;
+        ld(k, r, q0, q1, sc);
+        dec(q0, q1, sc, v);
     };
     auto put = [&](int k, int64_t r, uint4 q0, uint4 q1, __half sc) {  // into the right neighbour's slot k
-        int8_t * q = q_at(right, k) + r * Q8_RU;
+        int8_t * q = q_at(right, k) + r * UB;
         *(uint4 *) (q + o0) = q0;
-        *(uint4 *) (q + o1) = q1;
+        if (BITS == 8) {
+            *(uint4 *) (q + o1) = q1;
+        }
         s_at(right, k)[r * 32 + lane] = sc;
     };
     // reduce-scatter
@@ -315,7 +371,7 @@ static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers
             }
             uint4  q0, q1;
             __half sc;
-            q8_enc32(v, q0, q1, sc);
+            enc(v, q0, q1, sc);
             put(s, u - cb, q0, q1, sc);
         }
         signal(s);
@@ -336,8 +392,8 @@ static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers
             }
             uint4  q0, q1;
             __half sc;
-            q8_enc32(v, q0, q1, sc);
-            q8_dec32(q0, q1, sc, v);  // the owner keeps what the others will decode
+            enc(v, q0, q1, sc);
+            dec(q0, q1, sc, v);  // the owner keeps what the others will decode
             q8_store16(x + u * Q8_RU + o0, v);
             q8_store16(x + u * Q8_RU + o1, v + 16);
             put(n - 1, u - cb, q0, q1, sc);
@@ -351,12 +407,11 @@ static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers
         const int     k  = n - 1 + t;
         wait(k);
         for (int64_t u = cb + w0; u < ce; u += nw) {
-            const int8_t * qs  = q_at(me, k) + (u - cb) * Q8_RU;
-            const uint4    q0  = __ldcg((const uint4 *) (qs + o0));
-            const uint4    q1  = __ldcg((const uint4 *) (qs + o1));
-            const __half   sch = __ldcg(s_at(me, k) + (u - cb) * 32 + lane);
+            uint4  q0, q1 = make_uint4(0, 0, 0, 0);
+            __half sch;
+            ld(k, u - cb, q0, q1, sch);
             float v[32];
-            q8_dec32(q0, q1, sch, v);
+            dec(q0, q1, sch, v);
             q8_store16(x + u * Q8_RU + o0, v);
             q8_store16(x + u * Q8_RU + o1, v + 16);
             if (t < n - 2) {
@@ -430,6 +485,8 @@ ggml_cuda_ar_q8 * ggml_cuda_ar_q8_init(const int * devices, size_t n_devices) {
     ar->n = (int) n_devices;
     const char * ring_env = getenv("GGML_CUDA_AR_Q8_RING");
     ar->ring = ring_env ? atoi(ring_env) != 0 : true;
+    const char * bits_env = getenv("GGML_CUDA_AR_Q8_BITS");
+    ar->bits = bits_env && atoi(bits_env) == 4 && ar->ring ? 4 : 8;
     ar->devices.assign(devices, devices + n_devices);
     for (int d = 0; d < ar->n; d++) {
         ggml_cuda_set_device(devices[d]);
@@ -503,7 +560,11 @@ bool ggml_cuda_ar_q8_allreduce(ggml_cuda_ar_q8 * ar, float ** data, int64_t ne, 
         const int64_t nu = ne / Q8_RU;
         for (int d = 0; d < ar->n; d++) {
             ggml_cuda_set_device(ar->devices[d]);
-            q8_ring<<<Q8_RING_BLOCKS, Q8_NT, 0, streams[d]>>>(data[d], ar->r, d, ar->n, nu, ar->rcap, ar->ctr[d]);
+            if (ar->bits == 4) {
+                q8_ring<4><<<Q8_RING_BLOCKS, Q8_NT, 0, streams[d]>>>(data[d], ar->r, d, ar->n, nu, ar->rcap, ar->ctr[d]);
+            } else {
+                q8_ring<8><<<Q8_RING_BLOCKS, Q8_NT, 0, streams[d]>>>(data[d], ar->r, d, ar->n, nu, ar->rcap, ar->ctr[d]);
+            }
             CUDA_CHECK(cudaGetLastError());
         }
         return true;
