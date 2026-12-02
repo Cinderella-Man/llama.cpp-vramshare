@@ -215,7 +215,53 @@ static __global__ void __launch_bounds__(Q8_NT) q8_gather(float * x, q8_peers P,
 // keep the decoded sum, send it on; all-gather in n - 1 steps, the compressed sums forwarded as they are. Slot
 // (parity, k) on the receiving rank: k = s for the reduce-scatter steps, n - 1 + t for the all-gather steps. Every
 // block waits only for the left neighbour; at most one block per SM (all resident).
+//
+// Units of 1024 values: lane l of a warp owns one scale block of 32 (the 16 values at 16 l and the 16 at 512 + 16 l),
+// so each of a warp's two 16-byte stores writes 512 contiguous bytes and its 32 scales one contiguous 64-byte run
+// (128-value units with separate 8-byte scale writes moved about 13.5 GB/s across an X570's P2P fabric).
+#define Q8_RU 1024
+
 static __device__ __forceinline__ int64_t q8_chunk(int c, int64_t nu, int n) { return (int64_t) c * nu / n; }
+
+static __device__ __forceinline__ void q8_load16(const float * p, float v[16]) {
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        const float4 f = ((const float4 *) p)[k];
+        v[4 * k] = f.x; v[4 * k + 1] = f.y; v[4 * k + 2] = f.z; v[4 * k + 3] = f.w;
+    }
+}
+static __device__ __forceinline__ void q8_store16(float * p, const float v[16]) {
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+        ((float4 *) p)[k] = make_float4(v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]);
+    }
+}
+static __device__ __forceinline__ void q8_enc32(const float v[32], uint4 & q0, uint4 & q1, __half & sc) {
+    float m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        m = fmaxf(m, fabsf(v[i]));
+    }
+    sc = __float2half(m / 127.0f);
+    const float s = __half2float(sc), inv = s > 0.0f ? 1.0f / s : 0.0f;
+    signed char q[32];
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        q[i] = (signed char) max(-127, min(127, __float2int_rn(v[i] * inv)));
+    }
+    q0 = *(const uint4 *) q;
+    q1 = *(const uint4 *) (q + 16);
+}
+static __device__ __forceinline__ void q8_dec32(uint4 q0, uint4 q1, __half sch, float v[32]) {
+    const float         s = __half2float(sch);
+    const signed char * a = (const signed char *) &q0;
+    const signed char * b = (const signed char *) &q1;
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        v[i]      = a[i] * s;
+        v[16 + i] = b[i] * s;
+    }
+}
 
 static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers R, int me, int n, int64_t nu,
                                                         int64_t rcap, unsigned * ctr) {
@@ -223,6 +269,7 @@ static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers
     const int      par   = e & 1;
     const int      right = (me + 1) % n;
     const int      lane  = threadIdx.x & 31;
+    const int      o0 = 16 * lane, o1 = 512 + 16 * lane;
     const int64_t  w0 = (int64_t) blockIdx.x * (Q8_NT / 32) + (threadIdx.x >> 5), nw = (int64_t) gridDim.x * (Q8_NT / 32);
     const int      steps = 2 * (n - 1);
     auto q_at = [&](int d, int k) { return R.slot[d] + ((int64_t) (par * steps + k)) * rcap; };
@@ -237,6 +284,16 @@ static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers
     auto signal = [&](int k) {  // after every block's writes of step k: raise the right neighbour's flag k
         q8_last_block(ctr + 4 + k, [&]() { q8_st_release(R.flag[right] + k, e); });
     };
+    auto get = [&](int k, int64_t r, float v[32]) {  // unit r (relative to its chunk) of this rank's slot k
+        const int8_t * q = q_at(me, k) + r * Q8_RU;
+        q8_dec32(__ldcg((const uint4 *) (q + o0)), __ldcg((const uint4 *) (q + o1)), __ldcg(s_at(me, k) + r * 32 + lane), v);
+    };
+    auto put = [&](int k, int64_t r, uint4 q0, uint4 q1, __half sc) {  // into the right neighbour's slot k
+        int8_t * q = q_at(right, k) + r * Q8_RU;
+        *(uint4 *) (q + o0) = q0;
+        *(uint4 *) (q + o1) = q1;
+        s_at(right, k)[r * 32 + lane] = sc;
+    };
     // reduce-scatter
     for (int s = 0; s < n - 1; s++) {
         const int     c  = ((me - s) % n + n) % n;
@@ -245,21 +302,21 @@ static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers
             wait(s - 1);
         }
         for (int64_t u = cb + w0; u < ce; u += nw) {
-            const int64_t o = (u - cb) * 128 + lane * 4;
-            float4 f = *(const float4 *) (x + u * 128 + lane * 4);
-            float  v[4] = {f.x, f.y, f.z, f.w};
+            float v[32];
+            q8_load16(x + u * Q8_RU + o0, v);
+            q8_load16(x + u * Q8_RU + o1, v + 16);
             if (s > 0) {
-                float w[4];
-                q8_decode(q_at(me, s - 1) + o, s_at(me, s - 1) + o / 32, w);
-                v[0] += w[0]; v[1] += w[1]; v[2] += w[2]; v[3] += w[3];
+                float w[32];
+                get(s - 1, u - cb, w);
+#pragma unroll
+                for (int i = 0; i < 32; i++) {
+                    v[i] += w[i];
+                }
             }
-            char4  q;
+            uint4  q0, q1;
             __half sc;
-            q8_encode(v, q, sc);
-            *(char4 *) (q_at(right, s) + o) = q;
-            if ((lane & 7) == 0) {
-                s_at(right, s)[o / 32] = sc;
-            }
+            q8_enc32(v, q0, q1, sc);
+            put(s, u - cb, q0, q1, sc);
         }
         signal(s);
     }
@@ -269,21 +326,21 @@ static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers
         const int64_t cb = q8_chunk(c, nu, n), ce = q8_chunk(c + 1, nu, n);
         wait(n - 2);
         for (int64_t u = cb + w0; u < ce; u += nw) {
-            const int64_t o = (u - cb) * 128 + lane * 4;
-            float4 f = *(const float4 *) (x + u * 128 + lane * 4);
-            float  v[4] = {f.x, f.y, f.z, f.w};
-            float  w[4];
-            q8_decode(q_at(me, n - 2) + o, s_at(me, n - 2) + o / 32, w);
-            v[0] += w[0]; v[1] += w[1]; v[2] += w[2]; v[3] += w[3];
-            char4  q;
-            __half sc;
-            q8_encode(v, q, sc);
-            const float d = __half2float(sc);
-            *(float4 *) (x + u * 128 + lane * 4) = make_float4(q.x * d, q.y * d, q.z * d, q.w * d);
-            *(char4 *) (q_at(right, n - 1) + o) = q;
-            if ((lane & 7) == 0) {
-                s_at(right, n - 1)[o / 32] = sc;
+            float v[32], w[32];
+            q8_load16(x + u * Q8_RU + o0, v);
+            q8_load16(x + u * Q8_RU + o1, v + 16);
+            get(n - 2, u - cb, w);
+#pragma unroll
+            for (int i = 0; i < 32; i++) {
+                v[i] += w[i];
             }
+            uint4  q0, q1;
+            __half sc;
+            q8_enc32(v, q0, q1, sc);
+            q8_dec32(q0, q1, sc, v);  // the owner keeps what the others will decode
+            q8_store16(x + u * Q8_RU + o0, v);
+            q8_store16(x + u * Q8_RU + o1, v + 16);
+            put(n - 1, u - cb, q0, q1, sc);
         }
         signal(n - 1);
     }
@@ -294,15 +351,16 @@ static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers
         const int     k  = n - 1 + t;
         wait(k);
         for (int64_t u = cb + w0; u < ce; u += nw) {
-            const int64_t o = (u - cb) * 128 + lane * 4;
-            float v[4];
-            q8_decode(q_at(me, k) + o, s_at(me, k) + o / 32, v);
-            *(float4 *) (x + u * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
+            const int8_t * qs  = q_at(me, k) + (u - cb) * Q8_RU;
+            const uint4    q0  = __ldcg((const uint4 *) (qs + o0));
+            const uint4    q1  = __ldcg((const uint4 *) (qs + o1));
+            const __half   sch = __ldcg(s_at(me, k) + (u - cb) * 32 + lane);
+            float v[32];
+            q8_dec32(q0, q1, sch, v);
+            q8_store16(x + u * Q8_RU + o0, v);
+            q8_store16(x + u * Q8_RU + o1, v + 16);
             if (t < n - 2) {
-                *(char4 *) (q_at(right, k + 1) + o) = __ldcg((const char4 *) (q_at(me, k) + o));
-                if ((lane & 7) == 0) {
-                    s_at(right, k + 1)[o / 32] = __ldcg(s_at(me, k) + o / 32);
-                }
+                put(k + 1, u - cb, q0, q1, sch);
             }
         }
         if (t < n - 2) {
@@ -342,7 +400,7 @@ static bool q8_grow(ggml_cuda_ar_q8 * ar, int64_t ne) {
     }
     q8_free_buffers(ar);
     const int64_t cap  = (ne + (1 << 20) - 1) / (1 << 20) * (1 << 20);
-    const int64_t rcap = (cap / 128 / ar->n + 2) * 128;
+    const int64_t rcap = (cap / Q8_RU / ar->n + 2) * Q8_RU;
     const int64_t nslot = 2 * 2 * (ar->n - 1);
     for (int d = 0; d < ar->n; d++) {
         ggml_cuda_set_device(ar->devices[d]);
@@ -438,11 +496,11 @@ void ggml_cuda_ar_q8_free(ggml_cuda_ar_q8 * ar) {
 }
 
 bool ggml_cuda_ar_q8_allreduce(ggml_cuda_ar_q8 * ar, float ** data, int64_t ne, cudaStream_t * streams) {
-    if (ne <= 0 || ne % 128 != 0 || !q8_grow(ar, ne)) {
+    if (ne <= 0 || ne % (ar->ring ? Q8_RU : 128) != 0 || !q8_grow(ar, ne)) {
         return false;
     }
-    const int64_t nu = ne / 128;
     if (ar->ring) {
+        const int64_t nu = ne / Q8_RU;
         for (int d = 0; d < ar->n; d++) {
             ggml_cuda_set_device(ar->devices[d]);
             q8_ring<<<Q8_RING_BLOCKS, Q8_NT, 0, streams[d]>>>(data[d], ar->r, d, ar->n, nu, ar->rcap, ar->ctr[d]);
@@ -450,6 +508,7 @@ bool ggml_cuda_ar_q8_allreduce(ggml_cuda_ar_q8 * ar, float ** data, int64_t ne, 
         }
         return true;
     }
+    const int64_t nu = ne / 128;
     for (int d = 0; d < ar->n; d++) {
         ggml_cuda_set_device(ar->devices[d]);
         q8_push<<<Q8_BLOCKS, Q8_NT, 0, streams[d]>>>(data[d], ar->p, d, ar->n, nu, ar->cap, ar->ctr[d]);
