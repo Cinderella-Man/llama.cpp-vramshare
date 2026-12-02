@@ -89,19 +89,24 @@ static __device__ __forceinline__ void q8_decode(const int8_t * q, const __half 
     v[3] = c.w * s;
 }
 
-// The last block of a grid (after every block's writes and a system fence) runs `last`.
+// The last block of a grid runs `last`. Ordering as NCCL's own P2P protocol does it, extended across blocks: the
+// block barrier after every thread's writes, then thread 0 fences at system scope (cumulative over the block's
+// writes) before its atomic, and the last block's thread 0 fences again after its atomic before `last` raises a flag.
+// (The first version fenced in every thread before the barrier and not after: a rank could read its staging before
+// the data had landed.)
 template <typename F>
 static __device__ __forceinline__ void q8_last_block(unsigned * counter, F last) {
-    __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
+        __threadfence_system();
         const unsigned prev = atomicAdd(counter, 1u);
         if (prev == gridDim.x - 1) {
-            *counter = 0;
             __threadfence_system();
+            *counter = 0;
             last();
         }
     }
+    __syncthreads();
 }
 
 static __global__ void __launch_bounds__(Q8_NT) q8_push(const float * x, q8_peers P, int me, int n, int64_t nu,
