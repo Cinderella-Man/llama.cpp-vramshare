@@ -3,6 +3,7 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-cuda/allreduce.cuh"
+#include "ggml-cuda/allreduce-q8.cuh"
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
@@ -1381,6 +1382,11 @@ struct ggml_backend_cuda_comm_context {
     // GGML_CUDA_ALLREDUCE=split: tensors below this size go through ar_pipeline, the rest through NCCL.
     size_t                      split_bytes = 0;
 
+    // GGML_CUDA_ALLREDUCE=q8: f32 tensors of at least q8_min_ne values through the compressed all-reduce over CUDA P2P
+    // (allreduce-q8.cuh), the rest through NCCL.
+    ggml_cuda_ar_q8 *           ar_q8     = nullptr;
+    int64_t                     q8_min_ne = 0;
+
     // Asynchronous all-reduce (used by the meta backend with GGML_META_ASYNC_AR=1): allreduce_tensor_async() runs a
     // tensor of the NCCL lane on a per-device communication stream, after the work enqueued so far on the compute
     // stream, and records event `slot`; wait(slot) makes the compute streams wait for it.
@@ -1427,6 +1433,7 @@ struct ggml_backend_cuda_comm_context {
         }
 #endif // GGML_USE_NCCL
         ggml_cuda_ar_pipeline_free(ar_pipeline);
+        ggml_cuda_ar_q8_free(ar_q8);
     }
 };
 
@@ -1590,6 +1597,38 @@ static bool ggml_backend_cuda_comm_try_allreduce_internal(
 static bool ggml_backend_cuda_comm_try_allreduce_split(
         ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
     if (ggml_nbytes(tensors[0]) < comm_ctx->split_bytes && ggml_backend_cuda_comm_allreduce_internal(comm_ctx, tensors)) {
+        return true;
+    }
+    return ggml_backend_cuda_comm_allreduce_nccl(comm_ctx, tensors);
+}
+#endif // GGML_USE_NCCL
+
+#ifdef GGML_USE_NCCL
+// GGML_CUDA_ALLREDUCE=q8: large f32 tensors compressed over CUDA P2P, everything else through NCCL.
+static bool ggml_backend_cuda_comm_try_allreduce_q8(
+        ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors) {
+    const int64_t ne = ggml_nelements(tensors[0]);
+    const size_t  n  = comm_ctx->backends.size();
+    bool          ok = comm_ctx->ar_q8 != nullptr && ne >= comm_ctx->q8_min_ne && ne % 128 == 0;
+    for (size_t i = 0; ok && i < n; ++i) {
+        ok = tensors[i] != nullptr && tensors[i]->type == GGML_TYPE_F32 && ggml_nelements(tensors[i]) == ne &&
+             ggml_is_contiguously_allocated(tensors[i]) && ((uintptr_t) tensors[i]->data & 0xF) == 0;
+    }
+    if (!ok) {
+        return ggml_backend_cuda_comm_allreduce_nccl(comm_ctx, tensors);
+    }
+    float *      data[GGML_CUDA_MAX_DEVICES];
+    cudaStream_t streams[GGML_CUDA_MAX_DEVICES];
+    for (size_t i = 0; i < n; ++i) {
+        ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+        ggml_cuda_set_device(cuda_ctx->device);
+        data[i]    = (float *) tensors[i]->data;
+        streams[i] = cuda_ctx->stream();
+        if ((tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            CUDA_CHECK(cudaMemsetAsync(data[i], 0, ggml_nbytes(tensors[i]), streams[i]));
+        }
+    }
+    if (ggml_cuda_ar_q8_allreduce(comm_ctx->ar_q8, data, ne, streams)) {
         return true;
     }
     return ggml_backend_cuda_comm_allreduce_nccl(comm_ctx, tensors);
@@ -1792,6 +1831,29 @@ static void ggml_backend_cuda_comm_init_split(ggml_backend_cuda_comm_context * r
 #endif // GGML_USE_NCCL
 }
 
+// GGML_CUDA_ALLREDUCE=q8: NCCL plus the compressed all-reduce over CUDA P2P for large tensors.
+static void ggml_backend_cuda_comm_init_q8(ggml_backend_cuda_comm_context * ret) {
+#ifdef GGML_USE_NCCL
+    ggml_backend_cuda_comm_init_nccl(ret);
+    if (ret->try_allreduce != ggml_backend_cuda_comm_try_allreduce_nccl) {
+        return;  // NCCL did not start: the chain already fell back
+    }
+    ret->ar_q8 = ggml_cuda_ar_q8_init(ret->dev_ids.data(), ret->dev_ids.size());
+    if (!ret->ar_q8) {
+        GGML_LOG_WARN("q8 AllReduce: not available (peer access?); NCCL only\n");
+        return;
+    }
+    const char * s = getenv("GGML_CUDA_AR_Q8_MIN_NE");
+    ret->q8_min_ne = s ? (int64_t) strtoll(s, nullptr, 0) : ((int64_t) 1 << 20);
+    ret->try_allreduce = ggml_backend_cuda_comm_try_allreduce_q8;
+    GGML_LOG_INFO("q8 AllReduce: f32 tensors of %lld values and more compressed (int8 + a scale per 32) over CUDA "
+                  "P2P, the rest through NCCL\n", (long long) ret->q8_min_ne);
+#else
+    GGML_LOG_WARN("q8 AllReduce needs NCCL; internal only\n");
+    ggml_backend_cuda_comm_init_internal(ret);
+#endif // GGML_USE_NCCL
+}
+
 // Top-level init.  Picks one of the init paths based on
 // GGML_CUDA_ALLREDUCE (or the platform default) and lets the chain handle
 // any fallback.  Unrecognised env values warn and fall through to the
@@ -1826,6 +1888,8 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
             ggml_backend_cuda_comm_init_internal(ret);
         } else if (env_str == "split") {
             ggml_backend_cuda_comm_init_split(ret);
+        } else if (env_str == "q8") {
+            ggml_backend_cuda_comm_init_q8(ret);
         } else if (env_str == "none") {
             ggml_backend_cuda_comm_init_none(ret);
         } else {
