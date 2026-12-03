@@ -160,11 +160,12 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     // Tensor parallelism: each layer's output projection and FFN in token chunks, ordered so that chunk c+1 does not
-    // read chunk c's results; with the meta backend's asynchronous all-reduce (GGML_META_ASYNC_AR=1) the all-reduce of
-    // one chunk then runs while the next chunk computes. LLAMA_TP_CHUNKS=k forces k chunks (0: none; chunks of at
-    // least LLAMA_TP_CHUNK_MIN tokens, default 64); unset, 2 chunks when the asynchronous all-reduce is on and each
-    // chunk gets at least 512 tokens: smaller chunks cost more than the overlap wins (every chunk reads the weights
-    // again). Not in the last layer (it may crop to the outputs).
+    // read chunk c's results; with the meta backend's asynchronous all-reduce (GGML_META_ASYNC_AR=1, the default for two
+    // devices) the all-reduce of one chunk then runs while the next chunk computes. LLAMA_TP_CHUNKS=k forces k chunks
+    // (0: none; chunks of at least LLAMA_TP_CHUNK_MIN tokens, default 64); unset, 2 chunks when the asynchronous
+    // all-reduce is on and each chunk gets at least 512 tokens: smaller chunks cost more than the overlap wins (every
+    // chunk reads the weights again; 3 chunks were slower than 2 on two RTX 3090s, 4 level at 4096 tokens). Not in the
+    // last layer (it may crop to the outputs).
     int n_chunks = 1;
     if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         const char * e_k     = getenv("LLAMA_TP_CHUNKS");
@@ -176,8 +177,8 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
             if (k > 1 && n_tokens >= (int64_t) k * min_rows) {
                 n_chunks = k;
             }
-        } else if (e_async != nullptr && atoi(e_async) != 0 && n_tokens >= 2 * 512) {
-            n_chunks = 2;
+        } else if ((e_async != nullptr ? atoi(e_async) != 0 : model.get_split_state_ud.n_devices == 2) && n_tokens >= 2 * 512) {
+            n_chunks = 2;  // the asynchronous all-reduce is on (asked for, or the default for two devices)
         }
     }
     const int64_t chunk_rows = ((n_tokens + n_chunks - 1) / n_chunks + 31) / 32 * 32;

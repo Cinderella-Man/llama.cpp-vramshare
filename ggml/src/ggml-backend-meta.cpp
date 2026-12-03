@@ -1922,7 +1922,8 @@ struct ggml_backend_meta_context {
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
 
-    // Asynchronous all-reduce (GGML_META_ASYNC_AR=1, if the backend has ggml_backend_comm_allreduce_tensor_async):
+    // Asynchronous all-reduce (GGML_META_ASYNC_AR=1, the default for two devices; if the backend has
+    // ggml_backend_comm_allreduce_tensor_async):
     // each all-reduce is issued asynchronously and a later subgraph waits for it only if it reads the reduced tensor,
     // so independent subgraphs in between (e.g. a model's token chunks) overlap the communication.
     typedef bool (*comm_allreduce_async_t)(void * comm_ctx, struct ggml_tensor ** tensors, int slot);
@@ -1967,10 +1968,15 @@ struct ggml_backend_meta_context {
             ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0]));
             comm_allreduce_async = (comm_allreduce_async_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_allreduce_tensor_async");
             comm_wait            = (comm_wait_t)            ggml_backend_reg_get_proc_address(reg, "ggml_backend_comm_wait");
+            // On by default for exactly two devices (with the VRAMShare NCCL fork, two RTX 3090s: prompts +8-9 %, with
+            // NVIDIA's NCCL +1-5 %, generation unchanged; three devices +0.6 %, so they keep it off), GGML_META_ASYNC_AR=0
+            // turns it off, =1 on. The model's token chunks (models/qwen35.cpp) follow the same rule.
             const char * env = getenv("GGML_META_ASYNC_AR");
-            async_ar = env != nullptr && atoi(env) != 0 && comm_allreduce_async != nullptr && comm_wait != nullptr;
+            const bool want  = env != nullptr ? atoi(env) != 0 : n_devs == 2;
+            async_ar = want && comm_allreduce_async != nullptr && comm_wait != nullptr;
             if (async_ar) {
-                GGML_LOG_INFO("%s: asynchronous all-reduce (GGML_META_ASYNC_AR)\n", __func__);
+                GGML_LOG_INFO("%s: asynchronous all-reduce (GGML_META_ASYNC_AR%s)\n", __func__,
+                              env != nullptr ? "" : ", the default for two devices");
             }
         }
     }
