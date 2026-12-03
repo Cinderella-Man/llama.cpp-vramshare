@@ -47,6 +47,7 @@ struct ggml_cuda_ar_q8 {
     int                  mode = 0;     // 0 owner (one kernel, packed), 1 ring, 2 owner3 (three kernels)
     bool                 ring = false;
     int                  bits = 8;  // GGML_CUDA_AR_Q8_BITS: 8 or 4 (ring only)
+    int                  rot = 1;   // GGML_CUDA_AR_Q8_ROTATE: rotate each 32-value block before coding (owner; default)
     int64_t              rcap = 0;  // values per ring slot (one chunk)
     q8_ring_peers        r = {};
 };
@@ -434,6 +435,58 @@ static __global__ void __launch_bounds__(Q8_NT) q8_ring(float * x, q8_ring_peers
 // their stretches decoded. Traffic in every direction at once spreads over all links: on three RTX 3090s with one
 // behind the X570 chipset 3.3 ms a call for the ring (bound by its slowest link) against about 2.8 for this.
 static __device__ __forceinline__ int64_t q8_ob(int d, int64_t nu, int n) { return (int64_t) d * nu / n; }
+// The rotation (owner kernel, GGML_CUDA_AR_Q8_ROTATE=1, the default), as in the NCCL fork: a lane's 32 values get
+// fixed signs, then the 32-point Walsh-Hadamard transform, orthonormal. Sums commute with it: the owner adds rotated
+// values and every card rotates back after decoding, on the coded integers (exact) with one multiply per value, so all
+// cards stay bit-identical. An outlier no longer sets its block's scale (the NCCL fork measured the error 2.6x and the
+// KL divergence 42 % lower, at no cost in time).
+#define Q8_SIGNS 0x6a09e667u
+static __device__ __forceinline__ void q8_wht32(float v[32]) {
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 32; i++) {
+            if ((i & h) == 0) {
+                const float a = v[i], b = v[i + h];
+                v[i]     = a + b;
+                v[i + h] = a - b;
+            }
+        }
+    }
+}
+static __device__ __forceinline__ void q8_rotate(float v[32]) {
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        if ((Q8_SIGNS >> i) & 1) {
+            v[i] = -v[i];
+        }
+    }
+    q8_wht32(v);
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        v[i] *= 0.17677669529663687f;
+    }
+}
+template <bool ROT> static __device__ __forceinline__ void q8_dec_out(uint4 q0, uint4 q1, __half sch, float v[32]) {
+    if constexpr (!ROT) {
+        q8_dec32(q0, q1, sch, v);
+    } else {
+        const signed char * a = (const signed char *) &q0;
+        const signed char * b = (const signed char *) &q1;
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            v[i]      = a[i];
+            v[16 + i] = b[i];
+        }
+        q8_wht32(v);
+        const float c = __half2float(sch) * 0.17677669529663687f;
+#pragma unroll
+        for (int i = 0; i < 32; i++) {
+            v[i] *= ((Q8_SIGNS >> i) & 1) ? -c : c;
+        }
+    }
+}
+
 static __device__ __forceinline__ int q8_owner_u(int64_t u, int64_t nu, int n) {
     int d = n - 1;
     while (d > 0 && u < q8_ob(d, nu, n)) {
@@ -442,21 +495,33 @@ static __device__ __forceinline__ int q8_owner_u(int64_t u, int64_t nu, int n) {
     return d;
 }
 
+// Each block works through one contiguous stretch of the units (its warps side by side), as the NCCL fork's order 1:
+// three RTX 3090s 11 % faster there than units dealt to warps across the grid.
+template <bool ROT>
 static __global__ void __launch_bounds__(Q8_NT) q8_owner1(float * x, q8_peers P, int me, int n, int64_t nu, int64_t cap,
                                                           unsigned * ctr) {
     const unsigned e    = *(volatile unsigned *) ctr + 1;
     const int      lane = threadIdx.x & 31;
     const int      o0 = 16 * lane, o1 = 512 + 16 * lane;
-    const int64_t  w0 = (int64_t) blockIdx.x * (Q8_NT / 32) + (threadIdx.x >> 5), nw = (int64_t) gridDim.x * (Q8_NT / 32);
-    // push
-    for (int64_t u = w0; u < nu; u += nw) {
-        const int o = q8_owner_u(u, nu, n);
-        if (o == me) {
-            continue;
-        }
+    const int64_t  mb = q8_ob(me, nu, n), mn = q8_ob(me + 1, nu, n) - mb;  // this card's stretch
+    auto span = [&](int64_t cnt, int64_t & j0, int64_t & j1) {
+        const int64_t per = (cnt + gridDim.x - 1) / gridDim.x, b0 = (int64_t) blockIdx.x * per;
+        j0 = b0 + (threadIdx.x >> 5);
+        j1 = b0 + per < cnt ? b0 + per : cnt;
+    };
+    const int64_t js = Q8_NT / 32;
+    int64_t       j0, j1;
+    // push: the units other cards own
+    span(nu - mn, j0, j1);
+    for (int64_t j = j0; j < j1; j += js) {
+        const int64_t u = j < mb ? j : j + mn;
+        const int     o = q8_owner_u(u, nu, n);
         float v[32];
         q8_load16(x + u * Q8_RU + o0, v);
         q8_load16(x + u * Q8_RU + o1, v + 16);
+        if constexpr (ROT) {
+            q8_rotate(v);
+        }
         uint4  q0, q1;
         __half sc;
         q8_enc32(v, q0, q1, sc);
@@ -478,10 +543,15 @@ static __global__ void __launch_bounds__(Q8_NT) q8_owner1(float * x, q8_peers P,
         }
     }
     __syncthreads();
-    for (int64_t u = q8_ob(me, nu, n) + w0; u < q8_ob(me + 1, nu, n); u += nw) {
+    span(mn, j0, j1);
+    for (int64_t j = j0; j < j1; j += js) {
+        const int64_t u = mb + j;
         float s[32];
         q8_load16(x + u * Q8_RU + o0, s);
         q8_load16(x + u * Q8_RU + o1, s + 16);
+        if constexpr (ROT) {
+            q8_rotate(s);
+        }
         for (int src = 0; src < n; src++) {
             if (src == me) {
                 continue;
@@ -498,7 +568,7 @@ static __global__ void __launch_bounds__(Q8_NT) q8_owner1(float * x, q8_peers P,
         uint4  q0, q1;
         __half sc;
         q8_enc32(s, q0, q1, sc);
-        q8_dec32(q0, q1, sc, s);  // what the others will decode
+        q8_dec_out<ROT>(q0, q1, sc, s);  // what the others will decode
         q8_store16(x + u * Q8_RU + o0, s);
         q8_store16(x + u * Q8_RU + o1, s + 16);
         for (int o = 0; o < n; o++) {
@@ -524,13 +594,13 @@ static __global__ void __launch_bounds__(Q8_NT) q8_owner1(float * x, q8_peers P,
         }
     }
     __syncthreads();
-    for (int64_t u = w0; u < nu; u += nw) {
-        if (q8_owner_u(u, nu, n) == me) {
-            continue;
-        }
+    span(nu - mn, j0, j1);
+    for (int64_t j = j0; j < j1; j += js) {
+        const int64_t  u = j < mb ? j : j + mn;
         const int8_t * q = P.sum[me] + u * Q8_RU;
         float          v[32];
-        q8_dec32(__ldcg((const uint4 *) (q + o0)), __ldcg((const uint4 *) (q + o1)), __ldcg(P.ssum[me] + u * 32 + lane), v);
+        q8_dec_out<ROT>(__ldcg((const uint4 *) (q + o0)), __ldcg((const uint4 *) (q + o1)),
+                        __ldcg(P.ssum[me] + u * 32 + lane), v);
         q8_store16(x + u * Q8_RU + o0, v);
         q8_store16(x + u * Q8_RU + o1, v + 16);
     }
@@ -604,6 +674,8 @@ ggml_cuda_ar_q8 * ggml_cuda_ar_q8_init(const int * devices, size_t n_devices) {
     ar->ring = ar->mode == 1;
     const char * bits_env = getenv("GGML_CUDA_AR_Q8_BITS");
     ar->bits = bits_env && atoi(bits_env) == 4 && ar->ring ? 4 : 8;  // 4 bits: ring only
+    const char * rot_env = getenv("GGML_CUDA_AR_Q8_ROTATE");
+    ar->rot = !(rot_env && atoi(rot_env) == 0);
     ar->devices.assign(devices, devices + n_devices);
     for (int d = 0; d < ar->n; d++) {
         ggml_cuda_set_device(devices[d]);
@@ -677,7 +749,11 @@ bool ggml_cuda_ar_q8_allreduce(ggml_cuda_ar_q8 * ar, float ** data, int64_t ne, 
         const int64_t nu = ne / Q8_RU;
         for (int d = 0; d < ar->n; d++) {
             ggml_cuda_set_device(ar->devices[d]);
-            q8_owner1<<<Q8_RING_BLOCKS, Q8_NT, 0, streams[d]>>>(data[d], ar->p, d, ar->n, nu, ar->cap, ar->ctr[d]);
+            if (ar->rot) {
+                q8_owner1<true><<<Q8_RING_BLOCKS, Q8_NT, 0, streams[d]>>>(data[d], ar->p, d, ar->n, nu, ar->cap, ar->ctr[d]);
+            } else {
+                q8_owner1<false><<<Q8_RING_BLOCKS, Q8_NT, 0, streams[d]>>>(data[d], ar->p, d, ar->n, nu, ar->cap, ar->ctr[d]);
+            }
             CUDA_CHECK(cudaGetLastError());
         }
         return true;
