@@ -1398,7 +1398,13 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
             if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                 int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, src, tensor);
                 // check if a backend with higher prio wants to offload the op
-                if (sched->op_offload && src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer)) {
+                const bool host_weights = src_backend_id == sched->n_backends - 1 && ggml_backend_buffer_is_host(src->buffer);
+                // experiment, GGML_SCHED_OFFLOAD_PEER=1: weights on a lower-priority GPU (a small card holding a
+                // model's overflow layers) are offloaded like weights in host memory: large batches (prompts) run
+                // on the faster card listed first, single tokens stay on the card that holds the weights
+                static const bool peer_offload = getenv("GGML_SCHED_OFFLOAD_PEER") != nullptr;
+                const bool peer_weights = peer_offload && src_backend_id > 0 && src_backend_id < sched->n_backends - 1;
+                if (sched->op_offload && (host_weights || peer_weights)) {
                     for (int b = 0; b < src_backend_id; b++) {
                         if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
                             SET_CAUSE(tensor, "1.off");
