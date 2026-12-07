@@ -102,9 +102,15 @@ static size_t ggml_vk_comm_p2p_offs(const ggml_backend_vk_comm_context * comm, u
     return ((round & 1) * comm->devs.size() + src) * comm->cap;
 }
 
+// NVIDIA's Vulkan driver imports a dma-buf exported by another vendor's GPU (amdgpu) only when its size is a multiple
+// of 64 KiB; any other size fails with VK_ERROR_OUT_OF_DEVICE_MEMORY (RTX 3080 + Radeon RX 470, driver 580.178.04).
+// The buffers are made at the first all-reduce, which can be one token: 4 x 20 KiB for a 5120-wide model with two
+// devices. Refused, it would turn the P2P all-reduce off for the whole run. Rounding up costs at most 64 KiB a device.
+static constexpr size_t ggml_vk_comm_p2p_size_align = 64 * 1024;
+
 static bool ggml_vk_comm_p2p_alloc(ggml_backend_vk_comm_context * comm, size_t cap) {
     const size_t n    = comm->devs.size();
-    const size_t size = 2 * n * cap;
+    const size_t size = GGML_PAD(2 * n * cap, ggml_vk_comm_p2p_size_align);
     for (size_t j = 0; j < n; j++) {
         vk_comm_device & d = comm->devs[j];
         d.recv_buf.assign(n, nullptr);
